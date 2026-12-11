@@ -135,6 +135,14 @@ Var jobaiPointerDir   ; the folder named in the pointer file, "" if none
     ${EndIf}
   FunctionEnd
 
+  ; With allowToChangeInstallationDirectory, electron-builder has already
+  ; defined MUI_PAGE_CUSTOMFUNCTION_PRE (instFilesPre) for the install-files
+  ; page that follows this one. Set it aside for this page, then put it back.
+  !ifdef MUI_PAGE_CUSTOMFUNCTION_PRE
+    !undef MUI_PAGE_CUSTOMFUNCTION_PRE
+    !define JOBAI_RESTORE_INSTFILES_PRE
+  !endif
+
   !define MUI_PAGE_HEADER_TEXT "Choose the data folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Where Termax keeps its settings, API keys and speech models."
   !define MUI_DIRECTORYPAGE_TEXT_TOP "Termax keeps its settings, saved API keys, the local Whisper install and its downloaded models in this folder. Whisper and a model can take a few GB, so pick a drive with room.$\r$\n$\r$\nYou can change it later in Termax's Settings (Data Folder), and test a folder there first."
@@ -144,6 +152,11 @@ Var jobaiPointerDir   ; the folder named in the pointer file, "" if none
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW JobAIDataDirShow
   !define MUI_PAGE_CUSTOMFUNCTION_LEAVE JobAIDataDirLeave
   !insertmacro MUI_PAGE_DIRECTORY
+
+  !ifdef JOBAI_RESTORE_INSTFILES_PRE
+    !define MUI_PAGE_CUSTOMFUNCTION_PRE instFilesPre
+    !undef JOBAI_RESTORE_INSTFILES_PRE
+  !endif
 !macroend
 
 ; Replaces electron-builder's finish page: same "Run Termax" checkbox, plus the
