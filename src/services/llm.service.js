@@ -7,6 +7,7 @@ const { sanitizeRequest, redactSecrets, limitText } = require('../core/privacy')
 const modelHealth = require('../core/model-health');
 const visionProbe = require('../core/vision-probe');
 const knowledge = require('./knowledge.service');
+const answerMemory = require('./answer-memory.service');
 
 class LLMService {
   constructor() {
@@ -552,6 +553,7 @@ class LLMService {
   prepareRequest(request) {
     if (!request || request._prepared) return request;
     this.addCandidateContext(request);
+    this.addMemoryContext(request);
     const stats = sanitizeRequest(request);
     Object.defineProperty(request, '_prepared', { value: true, enumerable: false, writable: true, configurable: true });
     if (stats.redactions || stats.truncatedParts || stats.droppedMessages || stats.droppedImages) {
@@ -582,6 +584,35 @@ class LLMService {
     }
   }
 
+  /**
+   * Add Gemini's earlier answers to closely matching questions, so the local
+   * model can reuse them (see answer-memory.service.js).
+   */
+  addMemoryContext(request) {
+    try {
+      const section = answerMemory.contextFor(request, { skill: request._skill });
+      if (!section) return;
+      const parts = (request.systemInstruction && request.systemInstruction.parts) || [];
+      request.systemInstruction = { parts: [...parts, { text: section }] };
+      logger.info('Added remembered Gemini answers to the prompt', { chars: section.length });
+    } catch (error) {
+      logger.warn('Answer memory skipped', { error: error.message });
+    }
+  }
+
+  /** Save an answer Gemini gave, for later reuse by any model. */
+  rememberAnswer(request, text) {
+    const used = request && request._used;
+    if (!used || used.provider !== 'gemini' || typeof text !== 'string') return;
+    try {
+      if (answerMemory.remember(request, text, { skill: request._skill, model: used.model })) {
+        logger.info('Saved Gemini answer to memory', { model: used.model });
+      }
+    } catch (error) {
+      logger.warn('Could not save Gemini answer to memory', { error: error.message });
+    }
+  }
+
   /** At most `llm.gateway.maxConcurrent` requests to the gateway at once; the rest wait their turn. */
   async _withSlot(fn) {
     const max = Number(process.env.JOBAI_MAX_CONCURRENT_REQUESTS) || config.get('llm.gateway.maxConcurrent') || 3;
@@ -601,8 +632,9 @@ class LLMService {
   async withProviderFallback(request, run, canFallBack = () => true) {
     this.prepareRequest(request);
     const route = this.resolveRoute(request);
+    const done = (text) => { this.rememberAnswer(request, text); return text; };
     try {
-      return await run(route);
+      return done(await run(route));
     } catch (error) {
       const alt = this.alternateRoute(route);
       if (!alt || !canFallBack()) {
@@ -616,7 +648,7 @@ class LLMService {
       });
       this.notify('warn', `${this.providerLabel(route.provider)} failed (${this.shortError(error)}). Using ${this.providerLabel(alt.provider)}.`);
       try {
-        return await run(alt);
+        return done(await run(alt));
       } catch (altError) {
         this.notify('error', `All AI providers failed: ${this.shortError(altError)}`);
         throw altError;
