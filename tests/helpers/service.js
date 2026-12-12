@@ -18,7 +18,8 @@ const USER_SHOT_B64 = USER_SHOT.toString('base64');
 function configure(gateway, extra = {}) {
   const keys = ['GEMINI_API_KEY', 'GATEWAY_API_KEY', 'GATEWAY_BASE_URL', 'GATEWAY_FORMAT', 'GATEWAY_AUTH', 'GATEWAY_MODELS',
     'GATEWAY_DISCOVERY', 'GATEWAY_FREE_ONLY', 'LLM_PROVIDER', 'LLM_ROUTING', 'JOBAI_MAX_CONCURRENT_REQUESTS',
-    'JOBAI_MAX_CONTEXT_CHARS', 'JOBAI_MAX_PART_CHARS', 'JOBAI_OCR_FALLBACK'];
+    'JOBAI_MAX_CONTEXT_CHARS', 'JOBAI_MAX_PART_CHARS', 'JOBAI_OCR_FALLBACK',
+    'LOCAL_FALLBACK', 'LOCAL_BASE_URL', 'LOCAL_MODEL', 'LOCAL_WAIT_DSA_MS', 'LOCAL_WAIT_INTERVIEW_MS', 'LOCAL_KEEP_WARM'];
   for (const k of keys) delete process.env[k];
   Object.assign(process.env, {
     GATEWAY_API_KEY: 'test-key-1234567890',
@@ -27,7 +28,10 @@ function configure(gateway, extra = {}) {
     GATEWAY_AUTH: 'bearer',
     GATEWAY_DISCOVERY: 'false',
     LLM_PROVIDER: 'gateway',
-    LLM_ROUTING: 'off'
+    LLM_ROUTING: 'off',
+    // The local fallback would reach a real Ollama on this PC: off unless a test turns it on.
+    LOCAL_FALLBACK: 'false',
+    LOCAL_KEEP_WARM: 'false'
   }, extra);
   modelHealth.reset();
   fs.rmSync(path.join(process.env.JOBAI_DATA_DIR, 'model-health.json'), { force: true });

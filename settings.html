@@ -268,6 +268,15 @@
         .gw-status.ok { color: #4ade80; opacity: 1; }
         .gw-status.err { color: #f87171; opacity: 1; }
         .gw-box { border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 8px; font-size: 12px; }
+        .ai-test { display: grid; gap: 6px; }
+        .ai-test .row { display: grid; grid-template-columns: 18px 1fr auto; gap: 8px; align-items: start; }
+        .ai-test .mark { font-weight: 700; text-align: center; }
+        .ai-test .ok .mark { color: #4ade80; }
+        .ai-test .err .mark { color: #f87171; }
+        .ai-test .off .mark { opacity: 0.5; }
+        .ai-test .name { font-weight: 600; }
+        .ai-test .sub { opacity: 0.7; font-size: 11px; overflow-wrap: anywhere; }
+        .ai-test .ms { font-variant-numeric: tabular-nums; opacity: 0.85; }
         .gw-list { max-height: 160px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
         .gw-list button { text-align: left; background: transparent; border: 0; color: inherit; font: inherit; font-family: monospace; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
         .gw-list button:hover { background: rgba(255,255,255,0.08); }
@@ -542,7 +551,7 @@
                     <div class="settings-item">
                         <div>
                             <div class="settings-item-label">Model routing</div>
-                            <div class="settings-item-description">Auto: Interview mode uses Gemini 3.1 Flash-Lite (fast) and Coding mode uses the custom provider's default model, when both keys are set. Otherwise the provider above answers.</div>
+                            <div class="settings-item-description">Auto: Interview mode uses Gemini 3.1 Flash-Lite (fast) and Coding mode uses the custom provider's default model (e.g. Kimi), when both keys are set. Otherwise the provider above answers. Either way, the local fallback below backs them up.</div>
                         </div>
                         <select class="input-field" id="llmRouting">
                             <option value="auto">Auto (by mode)</option>
@@ -555,6 +564,17 @@
                             <div class="settings-item-description">Your Google API key for Gemini models</div>
                         </div>
                         <input type="password" class="input-field" id="geminiKey" placeholder="Enter your Google API key">
+                    </div>
+                    <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px;">
+                        <div>
+                            <div class="settings-item-label">Test all AI</div>
+                            <div class="settings-item-description">Asks Gemini, the custom provider (e.g. Kimi) and the Ollama fallback a tiny question at the same time, the same way real answers are requested, and shows which ones answer, with which model and how fast. Uses the saved settings</div>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <button type="button" class="input-field gw-btn" id="testAllAiBtn">Test all AI</button>
+                            <span id="testAllAiStatus" class="gw-status"></span>
+                        </div>
+                        <div id="testAllAiResults" class="gw-box ai-test" hidden></div>
                     </div>
 
                     <div class="settings-subtitle">Custom provider (any model)</div>
@@ -648,6 +668,50 @@
                             <button type="button" class="input-field gw-btn" id="gwTestApiBtn">Test API</button>
                             <span id="gwApiStatus" class="gw-status"></span>
                         </div>
+                    </div>
+
+                    <div class="settings-subtitle">Local fallback (Ollama)</div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Use Ollama as the fallback</div>
+                            <div class="settings-item-description">When the main AI of a mode has not started answering after the wait below, Ollama on this PC is asked too and whichever answers first is shown. In Coding mode Ollama also redoes an answer that looks broken (empty, refused, cut off, or a solution without code). It also answers when the main AI fails</div>
+                        </div>
+                        <input type="checkbox" id="localFallback">
+                    </div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Ollama URL</div>
+                            <div class="settings-item-description">Ollama's OpenAI-style address on this PC</div>
+                        </div>
+                        <input type="text" class="input-field" id="localBaseUrl" spellcheck="false" placeholder="http://127.0.0.1:11434/v1">
+                    </div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Ollama model</div>
+                            <div class="settings-item-description">A model you pulled with <code>ollama pull</code></div>
+                        </div>
+                        <input type="text" class="input-field" id="localModel" spellcheck="false" placeholder="qwen3.5:4b">
+                    </div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Coding mode: wait (ms)</div>
+                            <div class="settings-item-description">How long the main AI (the custom provider, e.g. Kimi) may take to start answering before Ollama is asked too</div>
+                        </div>
+                        <input type="number" class="input-field" id="localWaitDsaMs" min="0" max="120000" step="500" placeholder="5000">
+                    </div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Interview mode: wait (ms)</div>
+                            <div class="settings-item-description">How long Gemini may take to start answering before Ollama is asked too</div>
+                        </div>
+                        <input type="number" class="input-field" id="localWaitInterviewMs" min="0" max="120000" step="500" placeholder="2000">
+                    </div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Keep the model loaded</div>
+                            <div class="settings-item-description">Load the Ollama model when Termax starts and keep it in memory (about 3 GB of GPU memory for qwen3.5:4b) so a fallback answers at once instead of loading from disk first. Released when Termax quits</div>
+                        </div>
+                        <input type="checkbox" id="localKeepWarm">
                     </div>
                 </div>
             </div>

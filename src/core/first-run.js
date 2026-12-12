@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { isLocalOllamaUrl } = require('./ollama-detect');
 
 /**
  * First-run detection and onboarding helper.
@@ -116,6 +117,19 @@ class FirstRunManager {
     return real(env.GEMINI_API_KEY) || (gatewayChosen && real(env.GATEWAY_BASE_URL) && real(env.GATEWAY_API_KEY));
   }
 
+  /** True when an AI that can answer is set up (Gemini key, or a chosen custom provider such as Ollama). */
+  llmReady() {
+    return this._hasLlmKey(this._readEnv());
+  }
+
+  /** The local Ollama set up as the answering AI, or null. */
+  _localAi(env) {
+    const chosen = (env.LLM_PROVIDER || '').trim().toLowerCase() === 'gateway';
+    if (!chosen || !isLocalOllamaUrl(env.GATEWAY_BASE_URL)) return null;
+    const model = (env.GATEWAY_MODELS || '').split(/[,\n]/)[0].trim();
+    return { provider: 'ollama', baseUrl: env.GATEWAY_BASE_URL.trim(), model: model || null };
+  }
+
   /**
    * Ensures a .env file exists. If not, copies env.example (if available)
    * or writes a minimal template.
@@ -169,6 +183,7 @@ class FirstRunManager {
       azureConfigured: !!(env.AZURE_SPEECH_KEY || '').trim() && !!(env.AZURE_SPEECH_REGION || '').trim(),
       whisperConfigured: !!(env.WHISPER_COMMAND || '').trim(),
       speechReady: this._speechReady(env),
+      localAi: this._localAi(env),
       needsOnboarding: this.needsOnboarding()
     };
   }

@@ -156,6 +156,7 @@ const speechService = require("./src/services/speech.service");
 const llmService = require("./src/services/llm.service");
 const ocrService = require("./src/services/ocr.service");
 const syncServer = require("./src/services/sync.server");
+const ollamaDetect = require("./src/core/ollama-detect");
 
 // Managers
 const windowManager = require("./src/managers/window.manager");
@@ -331,7 +332,17 @@ class ApplicationController {
       this.setupNetworkConfiguration();
 
       // Local service the JobFill extension posts your applications and answers to.
-      syncServer.start({ logger }).then((server) => { this.syncServer = server; });
+      syncServer.start({ logger }).then((server) => {
+        this.syncServer = server;
+        const err = syncServer.lastError();
+        if (!server && err) {
+          // Shown once the windows are up: without the service JobFill cannot share applications or answers.
+          this._syncWarning = err.code === "EADDRINUSE"
+            ? `JobFill sync is off: port ${err.port} is used by another program. Close it, or set JOBAI_SYNC_PORT in Settings and the same port in JobFill's dashboard (JobAI sync URL).`
+            : `JobFill sync is off: ${err.message}`;
+          this.showSyncWarning();
+        }
+      });
 
       // Small delay to ensure desktop/space detection is accurate
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -340,7 +351,9 @@ class ApplicationController {
       // so we can decide whether to defer showing the main overlay.
       let status;
       try {
-        this.firstRunManager.ensureEnv();
+        const env = this.firstRunManager.ensureEnv();
+        // A fresh install: use a local Ollama as the AI when it is running.
+        if (env.created) await this.useLocalOllamaIfRunning();
         status = this.firstRunManager.getStatus();
         this.isFirstRun = status.needsOnboarding;
         logger.info("First-run status", status);
@@ -359,6 +372,7 @@ class ApplicationController {
 
       this.starting = false;
       this.isReady = true;
+      this.showSyncWarning();
 
       // Launch the onboarding wizard if this is the first run.
       if (this.isFirstRun) {
@@ -761,6 +775,14 @@ class ApplicationController {
     ipcMain.handle("gateway-list-models", (_e, o) => llmService.listGatewayModels(o || {}));
     ipcMain.handle("gateway-auto-pick", (_e, o) => llmService.autoPickModels(o || {}, { freeOnly: !!(o && o.freeOnly) }));
     ipcMain.handle("gateway-test-api", (_e, o) => llmService.testGatewayApi(o || {}));
+    // Settings' "Test all AI": a real tiny question to Gemini, the custom provider and Ollama.
+    ipcMain.handle("test-all-models", async () => {
+      try {
+        return { success: true, results: await llmService.testAllModels() };
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+    });
     ipcMain.handle("gateway-test-model", (_e, model, o) => llmService.testGatewayModel(model, o || {}));
 
     ipcMain.handle("test-gemini-connection", async () => {
@@ -937,8 +959,8 @@ class ApplicationController {
     ipcMain.handle("dismiss-onboarding", async () => {
       try {
         windowManager.closeOnboarding();
-        if (this.firstRunManager.needsOnboarding() && !llmService.hasValidKey("GEMINI")) {
-          logger.info("Setup closed without a Gemini key, quitting");
+        if (this.firstRunManager.needsOnboarding() && !this.firstRunManager.llmReady()) {
+          logger.info("Setup closed without an AI set up (no Gemini key or local Ollama), quitting");
           app.quit();
           return { success: true, quit: true };
         }
@@ -1186,10 +1208,12 @@ class ApplicationController {
         this.activeSkill,
         sessionHistory.recent,
         needsProgrammingLanguage ? this.codingLanguage : null,
-        (delta) => {
+        (delta, info) => {
           windowManager.broadcastToAllWindows("transcription-llm-response-chunk", {
             messageId,
-            delta
+            delta,
+            // The text shown so far is replaced (a broken answer is being redone).
+            reset: !!(info && info.reset)
           });
         }
       );
@@ -1242,10 +1266,12 @@ class ApplicationController {
         this.activeSkill,
         sessionHistory.recent,
         needsProgrammingLanguage ? this.codingLanguage : null,
-        (delta) => {
+        (delta, info) => {
           windowManager.broadcastToAllWindows("transcription-llm-response-chunk", {
             messageId,
-            delta
+            delta,
+            // The text shown so far is replaced (a broken answer is being redone).
+            reset: !!(info && info.reset)
           });
         }
       );
@@ -1456,10 +1482,12 @@ class ApplicationController {
         this.activeSkill,
         sessionHistory.recent,
         needsProgrammingLanguage ? this.codingLanguage : null,
-        (delta) => {
+        (delta, info) => {
           this.sendToVoiceResponseWindows("transcription-llm-response-chunk", {
             messageId,
-            delta
+            delta,
+            // The text shown so far is replaced (a broken answer is being redone).
+            reset: !!(info && info.reset)
           });
         },
         screenshot
@@ -1741,6 +1769,8 @@ class ApplicationController {
   onWillQuit() {
     globalShortcut.unregisterAll();
     if (this.syncServer) this.syncServer.close();
+    // Free the GPU memory the kept-warm local model holds (best effort, not awaited).
+    llmService.releaseLocal().catch(() => {});
     speechService.shutdown();
     windowManager.destroyAllWindows();
 
@@ -1797,6 +1827,18 @@ class ApplicationController {
       gatewayFormat: process.env.GATEWAY_FORMAT || "",
       llmProvider: llmService.provider || "gemini",
       llmRouting: (process.env.LLM_ROUTING || "auto").toLowerCase() === "off" ? "off" : "auto",
+      // Local fallback (Ollama): resolved values, so Settings shows what is in use.
+      ...(() => {
+        const lf = llmService.localSettings();
+        return {
+          localFallback: lf.enabled,
+          localBaseUrl: lf.baseUrl,
+          localModel: lf.model,
+          localWaitDsaMs: lf.waitMs.dsa,
+          localWaitInterviewMs: lf.waitMs.interview,
+          localKeepWarm: lf.keepWarm,
+        };
+      })(),
 
       azureConfigured: !!process.env.AZURE_SPEECH_KEY && !!process.env.AZURE_SPEECH_REGION,
       speechAvailable: this.speechAvailable
@@ -1911,6 +1953,16 @@ class ApplicationController {
       if (settings.llmRouting === "auto" || settings.llmRouting === "off") {
         envUpdates.LLM_ROUTING = settings.llmRouting;
       }
+      if (typeof settings.localFallback === "boolean") envUpdates.LOCAL_FALLBACK = settings.localFallback ? "true" : "false";
+      if (typeof settings.localKeepWarm === "boolean") envUpdates.LOCAL_KEEP_WARM = settings.localKeepWarm ? "true" : "false";
+      if (typeof settings.localBaseUrl === "string" && /^https?:\/\/\S+$/i.test(settings.localBaseUrl.trim())) {
+        envUpdates.LOCAL_BASE_URL = settings.localBaseUrl.trim().replace(/\/+$/, "");
+      }
+      if (typeof settings.localModel === "string" && settings.localModel.trim()) envUpdates.LOCAL_MODEL = settings.localModel.trim();
+      for (const [field, key] of [["localWaitDsaMs", "LOCAL_WAIT_DSA_MS"], ["localWaitInterviewMs", "LOCAL_WAIT_INTERVIEW_MS"]]) {
+        const n = Number(settings[field]);
+        if (settings[field] !== undefined && settings[field] !== "" && Number.isFinite(n) && n >= 0 && n <= 120000) envUpdates[key] = String(Math.round(n));
+      }
 
       // Capture the previous whisper command BEFORE persisting — persistEnvUpdates
       // mutates process.env in place, so comparing afterwards would always read
@@ -1925,7 +1977,7 @@ class ApplicationController {
       // connection button in the onboarding wizard fails with
       // "Service not initialized" because the client was first created
       // at app startup, before any key was set.
-      const llmKeys = ["GEMINI_API_KEY", "GATEWAY_API_KEY", "GATEWAY_MODELS", "GATEWAY_EFFORT", "GATEWAY_DISCOVERY", "GATEWAY_FREE_ONLY", "GATEWAY_BASE_URL", "GATEWAY_AUTH", "GATEWAY_FORMAT", "LLM_PROVIDER"];
+      const llmKeys = ["GEMINI_API_KEY", "GATEWAY_API_KEY", "GATEWAY_MODELS", "GATEWAY_EFFORT", "GATEWAY_DISCOVERY", "GATEWAY_FREE_ONLY", "GATEWAY_BASE_URL", "GATEWAY_AUTH", "GATEWAY_FORMAT", "LLM_PROVIDER", "LOCAL_FALLBACK", "LOCAL_BASE_URL", "LOCAL_MODEL", "LOCAL_KEEP_WARM"];
       if (llmKeys.some((k) => envUpdates[k] !== undefined)) {
         try {
           llmService.initializeClient();
@@ -1990,6 +2042,39 @@ class ApplicationController {
     // You can extend this to save to a file or database
     // For now, we'll just keep them in memory
     logger.debug("Settings persisted", settings);
+  }
+
+  /**
+   * First launch only (a .env was just created): when Ollama is running on
+   * this PC, make it the AI that answers, so nothing has to be set up by hand.
+   * An existing setup is never changed here.
+   */
+  async useLocalOllamaIfRunning() {
+    try {
+      const found = await ollamaDetect.detectOllama();
+      if (!found.found) {
+        logger.info("No local Ollama found on first launch", { host: found.host, error: found.error });
+        return null;
+      }
+      const updates = ollamaDetect.ollamaEnv(found);
+      if (!this.persistEnvUpdates(updates).length) return null;
+      llmService.initializeClient();
+      logger.info("Using the local Ollama as the default AI", { host: found.host, model: updates.GATEWAY_MODELS, pulled: found.models.length });
+      return found;
+    } catch (e) {
+      logger.warn("Ollama check failed", { error: e.message });
+      return null;
+    }
+  }
+
+  /** Tell the user once that the JobFill sync service could not start (see sync.server.js). */
+  showSyncWarning() {
+    if (!this._syncWarning || this._syncWarningShown || !this.isReady) return;
+    this._syncWarningShown = true;
+    logger.warn(this._syncWarning);
+    try {
+      windowManager.broadcastToAllWindows("llm-notice", { level: "warn", message: this._syncWarning });
+    } catch (_) { /* windows not ready */ }
   }
 
   /**

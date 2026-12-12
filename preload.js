@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   gatewayListModels: (opts) => ipcRenderer.invoke('gateway-list-models', opts),
   gatewayAutoPick: (opts) => ipcRenderer.invoke('gateway-auto-pick', opts),
   gatewayTestApi: (opts) => ipcRenderer.invoke('gateway-test-api', opts),
+  testAllModels: () => ipcRenderer.invoke('test-all-models'),
   gatewayTestModel: (model, opts) => ipcRenderer.invoke('gateway-test-model', model, opts),
   testGeminiConnection: () => ipcRenderer.invoke('test-gemini-connection'),
   

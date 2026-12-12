@@ -90,12 +90,21 @@ function handler({ dir, logger } = {}) {
   };
 }
 
+let startError = null;
+
+/** Why the last start() did not listen ({ code, port, message }), or null (listening, or sync is off). */
+function lastError() {
+  return startError;
+}
+
 /** Start listening; resolves to the server, or null when the port is taken or sync is off. */
 function start({ port = Number(process.env.JOBAI_SYNC_PORT) || DEFAULT_PORT, dir, logger } = {}) {
+  startError = null;
   if (/^(false|0|off|no)$/i.test(String(process.env.JOBAI_SYNC || '').trim())) return Promise.resolve(null);
   return new Promise((resolve) => {
     const server = http.createServer(handler({ dir, logger }));
     server.once('error', (error) => {
+      startError = { code: error.code || null, port, message: error.message };
       if (logger) logger.warn('Knowledge sync service not started', { port, error: error.message });
       resolve(null);
     });
@@ -106,4 +115,4 @@ function start({ port = Number(process.env.JOBAI_SYNC_PORT) || DEFAULT_PORT, dir
   });
 }
 
-module.exports = { start, handler, allowedOrigin, DEFAULT_PORT };
+module.exports = { start, lastError, handler, allowedOrigin, DEFAULT_PORT };

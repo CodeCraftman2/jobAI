@@ -12,6 +12,7 @@ const { PROBE_QUESTION } = require('../../src/core/vision-probe');
  * @param {object}  [opts.status]           model -> HTTP status to fail with
  * @param {object}  [opts.delay]            model -> ms before answering
  * @param {number}  [opts.defaultDelay=0]
+ * @param {object}  [opts.text]             model -> answer text (default "answer from <model>")
  */
 async function startMockGateway(opts) {
   const vision = new Set(opts.vision || []);
@@ -33,7 +34,9 @@ async function startMockGateway(opts) {
       const body = JSON.parse(raw || '{}');
       const hasImage = raw.includes('image_url');
       const isProbe = raw.includes(PROBE_QUESTION);
-      calls.push({ model: body.model, hasImage, isProbe, stream: !!body.stream, raw });
+      const call = { model: body.model, hasImage, isProbe, stream: !!body.stream, raw, aborted: false };
+      calls.push(call);
+      res.on('close', () => { if (!res.writableEnded) call.aborted = true; }); // the client hung up first
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
@@ -45,7 +48,8 @@ async function startMockGateway(opts) {
           res.statusCode = 400;
           return res.end(JSON.stringify({ error: { message: 'this model does not support images' } }));
         }
-        const text = isProbe ? 'Red' : `answer from ${body.model}`;
+        if (call.aborted) return;
+        const text = isProbe ? 'Red' : ((opts.text && opts.text[body.model]) || `answer from ${body.model}`);
         if (body.stream) {
           res.setHeader('content-type', 'text/event-stream');
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`);

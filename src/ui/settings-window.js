@@ -25,6 +25,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const gatewayBaseUrlInput = document.getElementById('gatewayBaseUrl');
     const gatewayAuthSelect = document.getElementById('gatewayAuth');
     const gatewayFormatSelect = document.getElementById('gatewayFormat');
+    const localFallbackInput = document.getElementById('localFallback');
+    const localBaseUrlInput = document.getElementById('localBaseUrl');
+    const localModelInput = document.getElementById('localModel');
+    const localWaitDsaInput = document.getElementById('localWaitDsaMs');
+    const localWaitInterviewInput = document.getElementById('localWaitInterviewMs');
+    const localKeepWarmInput = document.getElementById('localKeepWarm');
     const gwAutoPickBtn = document.getElementById('gwAutoPickBtn');
     const gwDiscoverBtn = document.getElementById('gwDiscoverBtn');
     const gwTestModelsBtn = document.getElementById('gwTestModelsBtn');
@@ -134,6 +140,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (gatewayFormatSelect) gatewayFormatSelect.value = settings.gatewayFormat || '';
         if (llmProviderSelect) llmProviderSelect.value = settings.llmProvider || 'gemini';
         if (llmRoutingSelect) llmRoutingSelect.value = settings.llmRouting || 'auto';
+        if (localFallbackInput) localFallbackInput.checked = settings.localFallback !== false;
+        if (localBaseUrlInput) localBaseUrlInput.value = settings.localBaseUrl || '';
+        if (localModelInput) localModelInput.value = settings.localModel || '';
+        if (localWaitDsaInput) localWaitDsaInput.value = settings.localWaitDsaMs ?? '';
+        if (localWaitInterviewInput) localWaitInterviewInput.value = settings.localWaitInterviewMs ?? '';
+        if (localKeepWarmInput) localKeepWarmInput.checked = settings.localKeepWarm !== false;
 
         // Set C++ as default if no coding language is specified
         if (codingLanguageSelect) {
@@ -203,6 +215,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (gatewayFormatSelect) settings.gatewayFormat = gatewayFormatSelect.value;
         if (llmProviderSelect) settings.llmProvider = llmProviderSelect.value;
         if (llmRoutingSelect) settings.llmRouting = llmRoutingSelect.value;
+        if (localFallbackInput) settings.localFallback = localFallbackInput.checked;
+        if (localBaseUrlInput && localBaseUrlInput.value.trim()) settings.localBaseUrl = localBaseUrlInput.value.trim();
+        if (localModelInput && localModelInput.value.trim()) settings.localModel = localModelInput.value.trim();
+        if (localWaitDsaInput && localWaitDsaInput.value !== '') settings.localWaitDsaMs = localWaitDsaInput.value;
+        if (localWaitInterviewInput && localWaitInterviewInput.value !== '') settings.localWaitInterviewMs = localWaitInterviewInput.value;
+        if (localKeepWarmInput) settings.localKeepWarm = localKeepWarmInput.checked;
         if (codingLanguageSelect) settings.codingLanguage = codingLanguageSelect.value;
         if (activeSkillSelect) settings.activeSkill = activeSkillSelect.value;
 
@@ -376,6 +394,46 @@ document.addEventListener('DOMContentLoaded', () => {
         setStatus(gwApiStatus, 'Connected (' + r.format + ' format, ' + r.latency + ' ms, ' + detail + ').', 'ok');
     }));
 
+    // "Test all AI": Gemini, the custom provider (Kimi) and Ollama at once, one row each.
+    const testAllAiBtn = document.getElementById('testAllAiBtn');
+    const testAllAiStatus = document.getElementById('testAllAiStatus');
+    const testAllAiResults = document.getElementById('testAllAiResults');
+    const aiTestRow = (r) => {
+        const row = document.createElement('div');
+        row.className = 'row ' + (!r.configured ? 'off' : r.ok ? 'ok' : 'err');
+        const mark = document.createElement('div');
+        mark.className = 'mark';
+        mark.textContent = !r.configured ? '–' : r.ok ? '✓' : '✗';
+        const info = document.createElement('div');
+        const name = document.createElement('div');
+        name.className = 'name';
+        name.textContent = `${r.name} · ${r.role}`;
+        const sub = document.createElement('div');
+        sub.className = 'sub';
+        // Page and server text only ever goes in as text.
+        sub.textContent = r.ok
+            ? `${r.model} answered: "${r.reply}"`
+            : (r.configured ? `${r.model ? r.model + ': ' : ''}${r.error}` : r.error);
+        info.append(name, sub);
+        const ms = document.createElement('div');
+        ms.className = 'ms';
+        ms.textContent = r.ok ? `${(r.ms / 1000).toFixed(1)} s` : '';
+        row.append(mark, info, ms);
+        return row;
+    };
+    if (testAllAiBtn) testAllAiBtn.addEventListener('click', () => withBusy(testAllAiBtn, async () => {
+        saveSettings(); // a key typed just now is tested too
+        await new Promise((r) => setTimeout(r, 400));
+        setStatus(testAllAiStatus, 'Asking all three… (up to 30 s; a cold Ollama first loads its model)');
+        testAllAiResults.hidden = true;
+        const res = await window.electronAPI.testAllModels();
+        if (!res || !res.success) return setStatus(testAllAiStatus, (res && res.error) || 'Test failed.', 'err');
+        testAllAiResults.replaceChildren(...res.results.map(aiTestRow));
+        testAllAiResults.hidden = false;
+        const ok = res.results.filter((r) => r.ok).length;
+        setStatus(testAllAiStatus, `${ok} of ${res.results.length} answered.`, ok === res.results.length ? 'ok' : (ok ? '' : 'err'));
+    }));
+
     // Add event listeners for all inputs
     const inputs = [
         azureKeyInput,
@@ -397,7 +455,13 @@ document.addEventListener('DOMContentLoaded', () => {
         gatewayAuthSelect,
         gatewayFormatSelect,
         llmProviderSelect,
-        llmRoutingSelect
+        llmRoutingSelect,
+        localFallbackInput,
+        localBaseUrlInput,
+        localModelInput,
+        localWaitDsaInput,
+        localWaitInterviewInput,
+        localKeepWarmInput
     ];
 
     inputs.forEach(input => {

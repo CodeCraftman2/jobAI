@@ -807,6 +807,14 @@
             background: var(--border);
             border-radius: 3px;
         }
+        .local-ai {
+            display: flex; gap: 10px; align-items: flex-start;
+            margin: 0 0 16px; padding: 10px 12px; border-radius: 10px;
+            border: 1px solid rgba(74, 222, 128, 0.3); background: rgba(74, 222, 128, 0.08);
+            color: var(--text); font-size: 13px; line-height: 1.45;
+        }
+        .local-ai i { color: var(--success); margin-top: 2px; }
+        .local-ai[hidden] { display: none; }
     </style>
 </head>
 <body>
@@ -892,13 +900,20 @@
             <!-- SCREEN 2: API Key -->
             <section class="screen" data-screen="apikey">
                 <h1>Connect your AI</h1>
-                <p class="subtitle">
+                <p class="subtitle" id="apikeySubtitle">
                     A Google Gemini key is required: it answers interview questions and is the
                     automatic fallback if any other AI fails.
                 </p>
 
+                <div class="local-ai" id="localAiNote" hidden>
+                    <i class="fas fa-microchip"></i>
+                    <span><b>Local AI found:</b> Ollama is running on this PC and will answer with
+                    <code id="localAiModel">qwen3.5:4b</code>. Nothing leaves your PC and no key is needed.
+                    A Gemini key is optional: it answers interview questions faster and steps in if Ollama fails.</span>
+                </div>
+
                 <div class="field" id="geminiField">
-                    <label for="geminiKey">Gemini API Key (required)</label>
+                    <label for="geminiKey" id="geminiLabel">Gemini API Key (required)</label>
                     <div class="input-wrap">
                         <i class="fas fa-key icon"></i>
                         <input

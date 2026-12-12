@@ -8,6 +8,7 @@ const modelHealth = require('../core/model-health');
 const visionProbe = require('../core/vision-probe');
 const knowledge = require('./knowledge.service');
 const answerMemory = require('./answer-memory.service');
+const localFallback = require('./local-fallback');
 
 class LLMService {
   constructor() {
@@ -159,8 +160,29 @@ class LLMService {
   _gatewayStatusMessage(status, body, what) {
     if (status === 401 || status === 403) return `Rejected the credentials (HTTP ${status}). Check the API key and the credential kind.`;
     if (status === 404) return `${what} not found at this URL (HTTP 404). Check the base URL and API format.`;
-    if (status === 429) return 'Rate limited (HTTP 429). The key works, but wait a moment.';
+    if (status === 429) {
+      // Some providers (Moonshot/Kimi among them) also answer 429 when the account has no balance or
+      // quota left, which waiting does not fix. Show their own reason so the two can be told apart.
+      const reason = this._errorReason(body);
+      if (/quota|balance|insufficient|suspend|billing|credit|recharge|exceeded_current/i.test(reason)) {
+        return `Out of quota or balance (HTTP 429): ${reason}. Waiting will not help: top up or check the account.`;
+      }
+      return `Rate limited (HTTP 429)${reason ? ': ' + reason : ''}. The key works, but wait a moment.`;
+    }
     return `HTTP ${status}${body ? ': ' + body : ''}`;
+  }
+
+  /** The provider's own error message from a JSON (or plain) error body, short. */
+  _errorReason(body) {
+    const raw = String(body || '').trim();
+    if (!raw) return '';
+    try {
+      const j = JSON.parse(raw);
+      const e = j.error || j;
+      return String((typeof e === 'string' ? e : (e.message || e.type || e.code)) || '').slice(0, 160);
+    } catch (_) {
+      return raw.slice(0, 160);
+    }
   }
 
   /**
@@ -600,16 +622,18 @@ class LLMService {
     }
   }
 
-  /** Save an answer Gemini gave, for later reuse by any model. */
+  /** Save an answer from a cloud AI (Gemini, or the custom provider such as Kimi), for reuse by any
+   *  model, the local fallback above all. The local model's own answers are not saved. */
   rememberAnswer(request, text) {
     const used = request && request._used;
-    if (!used || used.provider !== 'gemini' || typeof text !== 'string') return;
+    if (!used || !['gemini', 'gateway'].includes(used.provider) || typeof text !== 'string') return;
+    if (used.provider === 'gateway' && localFallback.sameEndpoint(this.gatewayConfig().baseUrl, this.localSettings().baseUrl)) return;
     try {
       if (answerMemory.remember(request, text, { skill: request._skill, model: used.model })) {
-        logger.info('Saved Gemini answer to memory', { model: used.model });
+        logger.info('Saved answer to memory', { provider: used.provider, model: used.model });
       }
     } catch (error) {
-      logger.warn('Could not save Gemini answer to memory', { error: error.message });
+      logger.warn('Could not save answer to memory', { error: error.message });
     }
   }
 
@@ -629,12 +653,19 @@ class LLMService {
     }
   }
 
-  async withProviderFallback(request, run, canFallBack = () => true) {
+  /**
+   * Answer on the mode's route. `run(route, { onDelta, signal })` performs the request on one route;
+   * `sink` receives streamed text (null when not streaming). With the local fallback on, the local
+   * model races the main AI (see local-fallback.js); when both fail, the other cloud provider answers.
+   */
+  async withProviderFallback(request, run, canFallBack = () => true, sink = null) {
     this.prepareRequest(request);
     const route = this.resolveRoute(request);
     const done = (text) => { this.rememberAnswer(request, text); return text; };
+    const local = this.localRouteFor(route, request);
+    if (local) return this._withLocalFallback(request, route, local, run, canFallBack, sink, done);
     try {
-      return done(await run(route));
+      return done(await run(route, { onDelta: sink, signal: null }));
     } catch (error) {
       const alt = this.alternateRoute(route);
       if (!alt || !canFallBack()) {
@@ -648,7 +679,7 @@ class LLMService {
       });
       this.notify('warn', `${this.providerLabel(route.provider)} failed (${this.shortError(error)}). Using ${this.providerLabel(alt.provider)}.`);
       try {
-        return done(await run(alt));
+        return done(await run(alt, { onDelta: sink, signal: null }));
       } catch (altError) {
         this.notify('error', `All AI providers failed: ${this.shortError(altError)}`);
         throw altError;
@@ -656,8 +687,220 @@ class LLMService {
     }
   }
 
+  // ── Local fallback (Ollama) ───────────────────────────────────────────
+  // Coding: main AI (e.g. Kimi) -> Ollama after LOCAL_WAIT_DSA_MS (5 s) or a broken answer.
+  // Interview: Gemini -> Ollama after LOCAL_WAIT_INTERVIEW_MS (2 s). See local-fallback.js.
+
+  localSettings() {
+    return localFallback.settings(process.env);
+  }
+
+  /** The local route that backs up `route`, or null (off, or the main AI already is that Ollama). */
+  localRouteFor(route, request) {
+    const s = this.localSettings();
+    if (!s.enabled || !route || route.provider === 'local') return null;
+    if (route.provider === 'gateway' && localFallback.sameEndpoint(this.gatewayConfig().baseUrl, s.baseUrl)) return null;
+    return { provider: 'local', model: s.model, effort: 'none', waitMs: localFallback.waitFor(s, request && request._skill) };
+  }
+
+  async _withLocalFallback(request, route, local, run, canFallBack, sink, done) {
+    const skill = String(request._skill || '').toLowerCase();
+    const mainName = this.providerLabel(route.provider);
+    const on = (r) => (onDelta, signal) => run(r, { onDelta, signal });
+    let result;
+    try {
+      result = await localFallback.raceAnswers({
+        primary: on(route),
+        fallback: on(local),
+        waitMs: local.waitMs,
+        onDelta: sink,
+        onFallbackStart: (why) => logger.info('Asking the local model too', { why, main: route.provider, waitMs: local.waitMs, model: local.model }),
+      });
+    } catch (error) {
+      if (error.streamed || !canFallBack()) {
+        this.notify('error', `${mainName} failed: ${this.shortError(error)}`);
+        throw error;
+      }
+      const alt = this.alternateRoute(route);
+      if (!alt) {
+        this.notify('error', `${mainName} and Ollama both failed: ${this.shortError(error.errors && error.errors.primary || error)}`);
+        throw error;
+      }
+      this.notify('warn', `${mainName} and Ollama both failed. Using ${this.providerLabel(alt.provider)}.`);
+      try {
+        return done(await run(alt, { onDelta: sink, signal: null }));
+      } catch (altError) {
+        this.notify('error', `All AI providers failed: ${this.shortError(altError)}`);
+        throw altError;
+      }
+    }
+
+    if (result.who === 'fallback') {
+      this.notify('warn', result.reason === 'slow'
+        ? `${mainName} had not started answering after ${Math.round(local.waitMs / 100) / 10} s, so Ollama answered.`
+        : `${mainName} failed, so Ollama answered.`);
+      return result.text; // the local model's own answers are not saved to memory
+    }
+
+    // Coding mode: a visibly broken answer from the main AI is redone by the local model.
+    const problem = skill === 'dsa' ? localFallback.answerProblem(result.text, skill) : '';
+    if (!problem) return done(result.text);
+    const mainUsed = request._used;
+    this.notify('warn', `${mainName}'s answer looked wrong (${problem}). Asking Ollama…`);
+    logger.warn('Main answer looked wrong; asking the local model', { problem, provider: route.provider });
+    if (sink) sink('', { reset: true });
+    try {
+      const text = await run(local, { onDelta: sink, signal: null });
+      if (!localFallback.answerProblem(text, skill)) return text;
+      logger.warn('The local answer looked wrong too; keeping the main one');
+    } catch (error) {
+      logger.warn('Local model failed to redo the answer', { error: error.message });
+    }
+    // Ollama could not do better: put the main answer back.
+    if (mainUsed) this.markUsed(request, mainUsed.provider, mainUsed.model);
+    if (sink) { sink('', { reset: true }); sink(result.text); }
+    return result.text;
+  }
+
+  /** One request to the local model (Ollama's OpenAI-style API). Screenshots go as OCR text. */
+  async executeLocalRequest(geminiRequest, onDelta, route, signal = null) {
+    let req = geminiRequest;
+    if (this.requestHasImage(req)) req = (await this.withOcrText(req)) || this.withoutImages(req);
+    if (signal && signal.aborted) throw localFallback.abortError();
+    const s = this.localSettings();
+    const cfg = {
+      apiKey: 'ollama', baseUrl: s.baseUrl, authStyle: 'bearer', format: 'openai', isOpenRouter: false, signal,
+      // A cold model first loads from disk; a stream then goes silent only if something is wrong.
+      timeout: onDelta ? 60000 : 180000,
+    };
+    const payload = this.toOpenAIRequest(req, route.model, typeof onDelta === 'function', route);
+    const text = await this._gatewayHttpRequest(payload, onDelta, cfg);
+    if (!text) throw new Error('Empty response from Ollama');
+    this.markUsed(geminiRequest, 'local', route.model);
+    return text;
+  }
+
+  /**
+   * Keep the local model loaded while the app runs, so a fallback after 2 s is
+   * not spent loading it from disk. Refreshed every 20 minutes; released on quit.
+   */
+  scheduleLocalWarm() {
+    clearTimeout(this._localWarmSoon);
+    this._localWarmSoon = setTimeout(() => this.warmLocal(), 1000);
+    if (this._localWarmSoon.unref) this._localWarmSoon.unref();
+  }
+
+  async warmLocal() {
+    clearInterval(this._localWarmTimer);
+    this._localWarmTimer = null;
+    const s = this.localSettings();
+    if (!s.enabled || !s.keepWarm || typeof fetch !== 'function') return false;
+    this._localWarmTimer = setInterval(() => this._loadLocal(s, '30m'), 20 * 60 * 1000);
+    if (this._localWarmTimer.unref) this._localWarmTimer.unref();
+    return this._loadLocal(s, '30m');
+  }
+
+  async releaseLocal() {
+    clearInterval(this._localWarmTimer);
+    this._localWarmTimer = null;
+    const s = this.localSettings();
+    if (!s.enabled || !s.keepWarm || !this._localWarmedModel) return false;
+    return this._loadLocal({ ...s, model: this._localWarmedModel }, 0);
+  }
+
+  async _loadLocal(s, keepAlive) {
+    try {
+      const res = await fetch(`${localFallback.apiRoot(s.baseUrl)}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: s.model, prompt: '', keep_alive: keepAlive, stream: false }),
+        signal: AbortSignal.timeout(keepAlive === 0 ? 3000 : 120000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      this._localWarmedModel = keepAlive === 0 ? null : s.model;
+      logger.info(keepAlive === 0 ? 'Released the local model' : 'Local model loaded and kept warm', { model: s.model });
+      return true;
+    } catch (error) {
+      logger.info('Could not reach the local model (Ollama)', { model: s.model, error: error.message });
+      return false;
+    }
+  }
+
+  /**
+   * Settings' "Test all AI": one tiny real question to Gemini, the custom provider (e.g. Kimi) and
+   * the local fallback (Ollama), all at once, the same way answers are requested (same model,
+   * effort and endpoint). Each result: { name, role, configured, ok, model, ms, reply, error }.
+   */
+  async testAllModels({ timeoutMs = 30000 } = {}) {
+    const question = () => {
+      const request = {
+        contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }],
+        generationConfig: { maxOutputTokens: 256 },
+      };
+      Object.defineProperty(request, '_prepared', { value: true, enumerable: false, writable: true, configurable: true });
+      return request;
+    };
+    const timed = async (run) => {
+      const started = Date.now();
+      const ctl = new AbortController();
+      let timer;
+      try {
+        const text = await Promise.race([
+          run(ctl.signal),
+          new Promise((_, reject) => { timer = setTimeout(() => { ctl.abort(); reject(new Error(`no answer within ${timeoutMs / 1000} s`)); }, timeoutMs); }),
+        ]);
+        return { ok: true, ms: Date.now() - started, reply: String(text || '').trim().slice(0, 60) };
+      } catch (error) {
+        return { ok: false, ms: Date.now() - started, error: this.shortError(error) };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const geminiRoute = (() => {
+      const r = config.get('llm.routing.interview');
+      return r && r.provider === 'gemini'
+        ? { provider: 'gemini', model: r.model, fallbackModels: [] }
+        : { provider: 'gemini', model: config.get('llm.gemini.model'), fallbackModels: [] };
+    })();
+    const gatewayRoute = this.hasValidKey('GATEWAY') ? { ...this.gatewayDefaultRoute(), fallbackModels: [] } : null;
+    const s = this.localSettings();
+    const localRoute = { provider: 'local', model: s.model, effort: 'none' };
+
+    const checks = [
+      {
+        name: 'Gemini', role: 'Interview (main)', model: geminiRoute.model,
+        configured: this.hasValidKey('GEMINI'), missing: 'No Gemini key saved.',
+        run: (signal) => this._executeRequestOnRoute(question(), geminiRoute, signal),
+      },
+      {
+        name: this.providerLabel('gateway'), role: 'Coding (main)', model: gatewayRoute && gatewayRoute.model,
+        configured: !!(gatewayRoute && gatewayRoute.model), missing: gatewayRoute ? 'No model in the model list.' : 'No custom provider key saved.',
+        run: (signal) => this.executeGatewayRequest(question(), null, gatewayRoute, true, signal),
+      },
+      {
+        name: 'Ollama', role: s.enabled ? 'Fallback (both modes)' : 'Fallback (turned off)', model: s.model,
+        configured: true, missing: '',
+        run: (signal) => this.executeLocalRequest(question(), null, localRoute, signal),
+      },
+    ];
+    return Promise.all(checks.map(async (c) => {
+      const base = { name: c.name, role: c.role, model: c.model || '', configured: c.configured };
+      if (!c.configured) return { ...base, ok: false, ms: 0, error: c.missing };
+      return { ...base, ...(await timed(c.run)) };
+    }));
+  }
+
   providerLabel(provider) {
-    return provider === 'gateway' ? 'Custom AI' : 'Gemini';
+    if (provider === 'local') return 'Ollama';
+    if (provider === 'gateway') {
+      const url = this.gatewayConfig().baseUrl;
+      if (/moonshot/i.test(url)) return 'Kimi';
+      if (localFallback.sameEndpoint(url, this.localSettings().baseUrl) || /:11434(\/|$)/.test(url)) return 'Ollama';
+      if (/openrouter\.ai/i.test(url)) return 'OpenRouter';
+      return 'Custom AI';
+    }
+    return 'Gemini';
   }
 
   /** One short line for the UI out of a (possibly JSON-laden) error message. */
@@ -743,6 +986,8 @@ class LLMService {
     this._discoveredModels = null;
     this._catalog = null;
     this.provider = this.resolveProvider();
+    // Settings may have changed the local fallback: (re)load its model in the background.
+    this.scheduleLocalWarm();
 
     if (this.provider === 'gateway') {
       this.initializeGatewayClient();
@@ -997,9 +1242,10 @@ class LLMService {
         geminiRequest.systemInstruction = { parts: [{ text: skillPrompt }] };
       }
 
-      const fullText = await this.executeStreamingRequest(geminiRequest, (delta) => {
-        if (typeof onDelta === 'function' && delta) {
-          onDelta(delta);
+      const fullText = await this.executeStreamingRequest(geminiRequest, (delta, info) => {
+        // info.reset: the text shown so far is replaced (a broken answer is being redone).
+        if (typeof onDelta === 'function' && (delta || (info && info.reset))) {
+          onDelta(delta, info);
         }
       });
 
@@ -1139,9 +1385,10 @@ class LLMService {
     try {
       const geminiRequest = this.tagRoute(this.buildGeminiRequest(text, activeSkill, sessionMemory, programmingLanguage), activeSkill);
 
-      const fullText = await this.executeStreamingRequest(geminiRequest, (delta) => {
-        if (typeof onDelta === 'function' && delta) {
-          onDelta(delta);
+      const fullText = await this.executeStreamingRequest(geminiRequest, (delta, info) => {
+        // info.reset: the text shown so far is replaced (a broken answer is being redone).
+        if (typeof onDelta === 'function' && (delta || (info && info.reset))) {
+          onDelta(delta, info);
         }
       });
 
@@ -1787,6 +2034,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
       return event.type === 'error' ? new Error(`${event.error?.type || 'error'}: ${event.error?.message || 'stream error'}`) : null;
     };
 
+    const signal = cfg.signal || null;
     return new Promise((resolve, reject) => {
       const req = lib.request(endpoint.href, options, (res) => {
         res.setEncoding('utf8');
@@ -1833,6 +2081,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
               const event = JSON.parse(raw);
               const d = deltaText(event);
               if (d) {
+                if (signal && signal.aborted) return;
                 text += d;
                 if (typeof onDelta === 'function') onDelta(d);
               } else {
@@ -1847,11 +2096,17 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
         res.on('error', (error) => reject(new Error(`Streaming response error: ${error.message}`)));
       });
 
-      req.on('error', (error) => reject(new Error(`Request failed: ${error.message}`)));
+      req.on('error', (error) => reject(signal && signal.aborted ? localFallback.abortError() : new Error(`Request failed: ${error.message}`)));
       req.on('timeout', () => {
         req.destroy();
         reject(new Error('Request timeout'));
       });
+      // Cancelled (another model answered first): drop the connection so the server stops too.
+      if (signal) {
+        const cancel = () => { req.destroy(); reject(localFallback.abortError()); };
+        if (signal.aborted) return cancel();
+        signal.addEventListener('abort', cancel, { once: true });
+      }
 
       req.write(postData);
       req.end();
@@ -1864,7 +2119,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
    * is tried, and models that failed recently are skipped. Images only go to
    * models confirmed to read them; if there are none, OCR text replaces them.
    */
-  async executeGatewayRequest(geminiRequest, onDelta = null, route = null, rerolled = false) {
+  async executeGatewayRequest(geminiRequest, onDelta = null, route = null, rerolled = false, signal = null) {
     const maxRetries = config.get('llm.gateway.maxRetries');
     await this.ensureGatewayModels();
     route = route || this.resolveRoute(geminiRequest);
@@ -1887,15 +2142,17 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
     for (const modelName of modelsToTry) {
       for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
+          if (signal && signal.aborted) throw localFallback.abortError();
           const payload = this.buildGatewayPayload(geminiRequest, modelName, stream, route);
           const started = Date.now();
-          const text = await this._withSlot(() => this._gatewayHttpRequest(payload, onDelta));
+          const text = await this._withSlot(() => this._gatewayHttpRequest(payload, onDelta, signal ? { ...this.gatewayConfig(), signal } : null));
           if (!text) throw new Error('Empty response from the API');
           modelHealth.recordLatency(healthKey(modelName), Date.now() - started);
           if (this._cooldowns) this._cooldowns.delete(coolKey(modelName));
           this.markUsed(geminiRequest, 'gateway', modelName);
           return text;
         } catch (error) {
+          if (error.aborted) throw error; // cancelled, not a model failure
           lastError = error;
           const errorInfo = this.analyzeError(error);
           logger.warn(`Gateway API attempt ${attempt} failed for model ${modelName}`, {
@@ -1923,14 +2180,14 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
       const ocrRequest = await this.withOcrText(geminiRequest);
       if (ocrRequest) {
         this.notify('warn', 'No model here can read images. Read the screen with OCR instead.');
-        return this.executeGatewayRequest(ocrRequest, onDelta, route, true);
+        return this.executeGatewayRequest(ocrRequest, onDelta, route, true, signal);
       }
       if (geminiRequest._imageOptional) {
         this.notify('warn', 'No model here can read images. Answered from the words only.');
         const textOnly = this.withoutImages(geminiRequest);
         const lastUser = [...textOnly.contents].reverse().find(c => c.role === 'user');
         if (lastUser) lastUser.parts = [...lastUser.parts, { text: '\n\n[Note: a screenshot of the screen was taken but could not be read. If the question depends on what is on screen, say the screen could not be read and ask the user to type or paste the problem. Do not claim there is no screenshot.]' }];
-        return this.executeGatewayRequest(textOnly, onDelta, route, true);
+        return this.executeGatewayRequest(textOnly, onDelta, route, true, signal);
       }
       const noVision = new Error('None of the models can read images, and OCR found no text on the screen. Add a vision-capable model in Settings, or a Gemini key.');
       noVision.noVision = true;
@@ -1946,7 +2203,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
       const after = (this._discoveredModels || []).join(',');
       if (after && after !== before) {
         logger.info('Rerolled gateway models after all failed', { models: after });
-        return this.executeGatewayRequest(geminiRequest, onDelta, { ...this.gatewayDefaultRoute(), effort: route.effort, maxTokens: route.maxTokens }, true);
+        return this.executeGatewayRequest(geminiRequest, onDelta, { ...this.gatewayDefaultRoute(), effort: route.effort, maxTokens: route.maxTokens }, true, signal);
       }
     }
 
@@ -1967,11 +2224,12 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
   }
 
   async executeRequest(geminiRequest) {
-    return this.withProviderFallback(geminiRequest, (route) => this._executeRequestOnRoute(geminiRequest, route));
+    return this.withProviderFallback(geminiRequest, (route, o) => this._executeRequestOnRoute(geminiRequest, route, o && o.signal));
   }
 
-  async _executeRequestOnRoute(geminiRequest, route) {
-    if (route.provider === 'gateway') return this.executeGatewayRequest(geminiRequest, null, route);
+  async _executeRequestOnRoute(geminiRequest, route, signal = null) {
+    if (route.provider === 'gateway') return this.executeGatewayRequest(geminiRequest, null, route, false, signal);
+    if (route.provider === 'local') return this.executeLocalRequest(geminiRequest, null, route, signal);
 
     const maxRetries = config.get('llm.gemini.maxRetries');
     const timeout = config.get('llm.gemini.timeout');
@@ -2005,10 +2263,11 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
             model: modelName
           });
 
+          if (signal && signal.aborted) throw localFallback.abortError();
           const requestPromise = this.getGeminiClient().models.generateContent({
             model: modelName,
             contents: geminiRequest.contents,
-            config: geminiRequest.generationConfig,
+            config: signal ? { ...geminiRequest.generationConfig, abortSignal: signal } : geminiRequest.generationConfig,
             systemInstruction: geminiRequest.systemInstruction
           });
           const result = await Promise.race([requestPromise, timeoutPromise]);
@@ -2037,6 +2296,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
           this.markUsed(geminiRequest, 'gemini', modelName);
           return text;
         } catch (error) {
+          if (signal && signal.aborted) throw localFallback.abortError();
           const errorInfo = this.analyzeError(error);
           lastError = error;
 
@@ -2125,9 +2385,10 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
       const geminiRequest = this.tagRoute(this.buildIntelligentTranscriptionRequest(text, activeSkill, sessionMemory, programmingLanguage), activeSkill);
       const withScreenshot = await this.attachScreenContext(geminiRequest, screenshot);
 
-      const fullText = await this.executeStreamingRequest(geminiRequest, (delta) => {
-        if (typeof onDelta === 'function' && delta) {
-          onDelta(delta);
+      const fullText = await this.executeStreamingRequest(geminiRequest, (delta, info) => {
+        // info.reset: the text shown so far is replaced (a broken answer is being redone).
+        if (typeof onDelta === 'function' && (delta || (info && info.reset))) {
+          onDelta(delta, info);
         }
       });
 
@@ -2195,20 +2456,24 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
     // Once text has reached the user, switching provider would repeat it, so
     // only fall back across providers while nothing has been streamed yet.
     let streamed = false;
-    const tracked = (delta) => {
-      streamed = true;
-      if (typeof onDelta === 'function') onDelta(delta);
+    const tracked = (delta, info) => {
+      if (delta) streamed = true;
+      if (typeof onDelta === 'function') onDelta(delta, info);
     };
     return this.withProviderFallback(
       geminiRequest,
-      (route) => this._executeStreamingOnRoute(geminiRequest, tracked, route),
-      () => !streamed
+      (route, o) => this._executeStreamingOnRoute(geminiRequest, o.onDelta, route, o.signal),
+      () => !streamed,
+      tracked
     );
   }
 
-  async _executeStreamingOnRoute(geminiRequest, onDelta, route) {
+  async _executeStreamingOnRoute(geminiRequest, onDelta, route, signal = null) {
     if (route.provider === 'gateway') {
-      return this.executeGatewayRequest(geminiRequest, onDelta || (() => {}), route);
+      return this.executeGatewayRequest(geminiRequest, onDelta || (() => {}), route, false, signal);
+    }
+    if (route.provider === 'local') {
+      return this.executeLocalRequest(geminiRequest, onDelta || (() => {}), route, signal);
     }
 
     const maxRetries = config.get('llm.gemini.maxRetries');
@@ -2222,7 +2487,8 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
     for (const modelName of modelsToTry) {
       for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-          const fullText = await this._streamRequestForModel(geminiRequest, modelName, apiKey, onDelta);
+          if (signal && signal.aborted) throw localFallback.abortError();
+          const fullText = await this._streamRequestForModel(geminiRequest, modelName, apiKey, onDelta, signal);
 
           if (!fullText) {
             throw new Error('Empty streamed response from Gemini API');
@@ -2237,6 +2503,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
           this.markUsed(geminiRequest, 'gemini', modelName);
           return fullText;
         } catch (error) {
+          if (error.aborted || (signal && signal.aborted)) throw localFallback.abortError();
           const errorInfo = this.analyzeError(error);
           lastError = error;
 
@@ -2270,7 +2537,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
     throw lastError || new Error('Gemini streaming request failed');
   }
 
-  _streamRequestForModel(geminiRequest, modelName, apiKey, onDelta) {
+  _streamRequestForModel(geminiRequest, modelName, apiKey, onDelta, signal = null) {
     const https = require('https');
     const timeout = config.get('llm.gemini.timeout');
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse`;
@@ -2323,7 +2590,7 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
             try {
               const json = JSON.parse(payload);
               const piece = this._extractChunkText(json);
-              if (piece) {
+              if (piece && !(signal && signal.aborted)) {
                 fullText += piece;
                 if (typeof onDelta === 'function') {
                   onDelta(piece);
@@ -2340,7 +2607,12 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
         res.on('error', (error) => reject(new Error(`Streaming response error: ${error.message}`)));
       });
 
-      req.on('error', (error) => reject(new Error(`Streaming request failed: ${error.message}`)));
+      req.on('error', (error) => reject(signal && signal.aborted ? localFallback.abortError() : new Error(`Streaming request failed: ${error.message}`)));
+      if (signal) {
+        const cancel = () => { req.destroy(); reject(localFallback.abortError()); };
+        if (signal.aborted) { cancel(); return; }
+        signal.addEventListener('abort', cancel, { once: true });
+      }
       req.on('timeout', () => {
         req.destroy();
         reject(new Error('Streaming request timeout'));
@@ -2709,11 +2981,12 @@ Remember: Be intelligent about filtering - only provide detailed responses when 
   }
 
   async executeAlternativeRequest(geminiRequest) {
-    return this.withProviderFallback(geminiRequest, (route) => this._executeAlternativeOnRoute(geminiRequest, route));
+    return this.withProviderFallback(geminiRequest, (route, o) => this._executeAlternativeOnRoute(geminiRequest, route, o && o.signal));
   }
 
-  async _executeAlternativeOnRoute(geminiRequest, route) {
-    if (route.provider === 'gateway') return this.executeGatewayRequest(geminiRequest, null, route);
+  async _executeAlternativeOnRoute(geminiRequest, route, signal = null) {
+    if (route.provider === 'gateway') return this.executeGatewayRequest(geminiRequest, null, route, false, signal);
+    if (route.provider === 'local') return this.executeLocalRequest(geminiRequest, null, route, signal);
 
     const https = require('https');
     const apiKey = config.getApiKey('GEMINI');

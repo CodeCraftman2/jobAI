@@ -61,6 +61,7 @@
       "!bin/**/*",
       "!scripts/__pycache__/**/*",
       "!scripts/check-speech-setup.ps1",
+      "!scripts/install-transaction.ps1",
       "!**/*.pyc",
       "!eng.traineddata"
     ],

@@ -629,9 +629,11 @@
     });
 
     api.onTranscriptionLlmResponseChunk((_e, data) => {
-      if (!data || !data.delta) return;
+      if (!data || (!data.delta && !data.reset)) return;
       const entry = findEntry(data.messageId) || startEntry(data.messageId);
-      entry.text += data.delta;
+      // reset: the answer so far is being redone by the fallback model.
+      if (data.reset) entry.text = '';
+      if (data.delta) entry.text += data.delta;
       refreshEntry(entry);
     });
 

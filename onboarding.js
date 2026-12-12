@@ -46,6 +46,7 @@
     geminiConfigured: false, // a key already exists in .env from a prior run
     gatewayKey: '',
     gatewayConfigured: false, // an other-AI key already exists in .env
+    localAi: null, // { provider: 'ollama', model } when a local Ollama answers (found on first launch)
     curlText: '',
     activeSkill: 'dsa',
     codingLanguage: 'cpp',
@@ -209,16 +210,28 @@
   const toggleVisGateway = $('#toggleVisGateway');
   const curlInput = $('#curlInput');
 
-  // Gemini is the one required key: it answers interview questions and is the
-  // fallback when any other AI fails.
+  // Gemini answers interview questions and is the fallback when any other AI
+  // fails. It is required unless a local Ollama was found, which then answers.
+  const hasGemini = () => !!(state.geminiKey.trim() || state.geminiConfigured);
   function llmKeyReady() {
-    return !!(state.geminiKey.trim() || state.geminiConfigured);
+    return hasGemini() || !!state.localAi;
   }
 
   function refreshKeyStatus() {
     if (state.geminiKey) setKeyStatus('idle', 'Key entered');
     else if (state.geminiConfigured) setKeyStatus('success', 'Already configured — click Continue');
+    else if (state.localAi) setKeyStatus('success', 'Using Ollama on this PC — click Continue');
     else keyStatus.style.display = 'none';
+  }
+
+  /** Ollama was set up on first launch: say so, and make the Gemini key optional. */
+  function showLocalAi(localAi) {
+    state.localAi = localAi;
+    $('#localAiNote').hidden = false;
+    if (localAi.model) $('#localAiModel').textContent = localAi.model;
+    $('#geminiLabel').textContent = 'Gemini API Key (optional)';
+    $('#apikeySubtitle').textContent = 'Ollama on this PC answers your questions. Add a Gemini key too if you like: it is faster for interview questions and takes over when Ollama fails.';
+    refreshKeyStatus();
   }
 
   geminiInput.addEventListener('input', () => {
@@ -244,7 +257,10 @@
   // key, credential kind, format and model; a typed key wins over the curl's.
   // With no model named, the app discovers working ones itself.
   function buildLlmPayload() {
-    const payload = { llmProvider: 'gemini' };
+    // A local Ollama stays the answering AI unless another AI is entered here
+    // together with a Gemini key (then Gemini leads, as without Ollama).
+    const otherEntered = !!(state.gatewayKey || state.curlText.trim());
+    const payload = { llmProvider: state.localAi && !(otherEntered && hasGemini()) ? 'gateway' : 'gemini' };
     if (state.geminiKey) payload.geminiKey = state.geminiKey;
 
     let key = state.gatewayKey;
@@ -273,6 +289,7 @@
       setKeyStatus('error', 'Enter a Gemini API key first');
       return;
     }
+    const testGemini = hasGemini();
     if (!window.electronAPI) return;
 
     const built = buildLlmPayload();
@@ -286,17 +303,25 @@
     try {
       await window.electronAPI.saveSettings(built.payload);
 
-      const g = await window.electronAPI.testGeminiConnection();
-      if (!g || !g.success) {
-        setKeyStatus('error', `Gemini: ${(g && g.error) || 'connection failed'}`);
-        return;
+      let text = '';
+      if (testGemini) {
+        const g = await window.electronAPI.testGeminiConnection();
+        if (!g || !g.success) {
+          setKeyStatus('error', `Gemini: ${(g && g.error) || 'connection failed'}`);
+          return;
+        }
+        text = 'Gemini connected';
       }
-      let text = 'Gemini connected';
-      if (built.hasOtherAi && window.electronAPI.gatewayTestApi) {
+      const otherName = state.localAi && !(state.gatewayKey || state.curlText.trim()) ? 'Ollama' : 'other AI';
+      if ((built.hasOtherAi || state.localAi) && window.electronAPI.gatewayTestApi) {
         const o = await window.electronAPI.gatewayTestApi({});
-        text += o && o.success
-          ? ' · other AI connected'
-          : ` · other AI failed (${(o && o.error) || 'unknown'}), Gemini will answer instead`;
+        if (!testGemini && !(o && o.success)) {
+          setKeyStatus('error', `${otherName}: ${(o && o.error) || 'connection failed'}`);
+          return;
+        }
+        text += (text ? ' · ' : '') + (o && o.success
+          ? `${otherName} connected`
+          : `${otherName} failed (${(o && o.error) || 'unknown'}), Gemini will answer instead`);
       }
       setKeyStatus('success', text);
     } catch (e) {
@@ -930,7 +955,9 @@
         state.geminiConfigured = true;
         geminiInput.placeholder = '•••••••••••••••• (already set)';
       }
-      if (s.anthropicConfigured) {
+      if (s.localAi) {
+        showLocalAi(s.localAi); // its placeholder key ("ollama") is not another AI's key
+      } else if (s.anthropicConfigured) {
         state.gatewayConfigured = true;
         gatewayInput.placeholder = '•••••••••••••••• (already set)';
       }
