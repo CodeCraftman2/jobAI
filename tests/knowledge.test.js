@@ -156,22 +156,20 @@ test('build-kb: reads the TypeScript project list and cleans READMEs', () => {
   assert.match(md, /See docs\./);
 });
 
-test('knowledge: the profile comes from CLAUDE.md sections, without contact details', () => {
+test('knowledge: the profile comes from profile.md, without contact details', () => {
   const dir = tmpDir();
-  fs.writeFileSync(path.join(dir, 'CLAUDE.md'), [
-    '# Workspace', 'Read chats.json first.', '',
+  fs.writeFileSync(path.join(dir, 'CLAUDE.md'), '## Candidate snapshot\n- Only in the ignored file');
+  assert.doesNotMatch(knowledge.contextFor('anything', { dir }), /Only in the ignored file/);
+
+  fs.writeFileSync(path.join(dir, 'profile.md'), [
     '## The job Asha wants', '- **Role:** lead generation', '',
-    '## Candidate snapshot', '- Name: Asha · Delhi · +91-9876543210 · asha@example.com', '- LinkedIn: linkedin.com/in/asha', '- Highlights: won a pitch competition', '',
-    '## How to help', '- Find openings.',
+    '## Candidate snapshot', '- Name: Asha · Delhi · +91-9876543210 · asha@example.com', '- LinkedIn: linkedin.com/in/asha', '- Highlights: won a pitch competition',
   ].join('\n'));
   const s = knowledge.contextFor('Why lead generation?', { dir });
   assert.match(s, /#### The job Asha wants\n- Role: lead generation/);
   assert.match(s, /won a pitch competition/);
-  assert.doesNotMatch(s, /9876543210|asha@example|linkedin|How to help|chats\.json/);
+  assert.doesNotMatch(s, /9876543210|asha@example|linkedin/);
   assert.match(s, /- Name: Asha · Delhi\n/, 'the name stays, so the model knows who the candidate is');
-
-  fs.writeFileSync(path.join(dir, 'profile.md'), 'I am Asha, a sales fresher.');
-  assert.match(knowledge.contextFor('anything', { dir }), /I am Asha, a sales fresher\./);
 });
 
 test('knowledge: a JobFill profile becomes facts, without contact details or matching rules', async () => {

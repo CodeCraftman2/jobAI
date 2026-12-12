@@ -10,7 +10,7 @@ const path = require('path');
  *   applications.json  [{ title, company, link, status, appliedOn, ... }] JobFill, via sync.server.js
  *   answers.json       [{ question, answer, saved }]                      JobFill, via sync.server.js
  *
- * plus profile.md (or the profile sections of a CLAUDE.md in the same folder),
+ * plus profile.md in the same folder,
  * which is always included.
  *
  * For each interview question only the few entries that share words with it
@@ -124,20 +124,14 @@ function addAnswers(items, dir) {
 
 // ---- profile ---------------------------------------------------------------------
 // A short always-included summary of who the candidate is and the job they want:
-// profile.md when present, else the matching sections of the folder's CLAUDE.md
-// (the job-search workspace keeps "The job ... wants" and "Candidate snapshot" there).
+// the folder's profile.md.
 // Contact lines are left out: the model never needs a phone number or email.
 
-const PROFILE_SECTION = /candidate|snapshot|job .*want|about me|profile|goals?/i;
 const CONTACT = /\+?\d[\d\s-]{8,}\d|@[a-z0-9-]+\.[a-z]|linkedin\.com|github\.com|\.github\.io/i;
 
 function profileText(dir = kbDir()) {
   const read = (name) => { try { return fs.readFileSync(path.join(dir, name), 'utf8'); } catch (_) { return ''; } };
-  let text = read('profile.md');
-  if (!text) {
-    const sections = read('CLAUDE.md').split(/\n(?=##\s)/).filter((s) => /^##\s/.test(s) && PROFILE_SECTION.test(s.split('\n')[0]));
-    text = sections.join('\n\n');
-  }
+  const text = read('profile.md');
   // "Name: Asha · Delhi · +91… · asha@…" keeps "Name: Asha · Delhi"; a line of only links goes.
   const withoutContact = (line) => {
     if (!CONTACT.test(line)) return line;
